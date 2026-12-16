@@ -11,7 +11,7 @@ RUN --mount=type=bind,source=.,target=/build-context \
     else \
         pip install --no-cache-dir -r requirements.txt; \
     fi
-COPY core.py app.py dashboard.py inventory.py ./
+COPY core.py app.py dashboard.py inventory.py push_protection.py ./
 COPY pages ./pages
 RUN useradd -m app && mkdir data && chown app:app data
 USER app

@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from contextlib import ExitStack
+from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
@@ -43,8 +44,11 @@ class TestSecretScanningScript(unittest.TestCase):
             button=Mock(return_value=False),
         )
         for method in ("title", "header", "markdown", "link_button", "page_link",
-                       "caption", "text", "dataframe", "success", "info", "warning"):
+                       "caption", "text", "dataframe", "success", "info", "warning",
+                       "subheader"):
             setattr(ui, method, Mock())
+        ui.sidebar.radio = Mock(return_value="Live GitHub APIs")
+        ui.columns = lambda n: [Mock() for _ in range(n)]
         plotly = ModuleType("plotly")
         plotly.express = ModuleType("plotly.express")
         modules = {
@@ -107,7 +111,7 @@ class TestDashboard(unittest.TestCase):
             "GITHUB_ORGS": "acme",
         }))
         self.fetch = stack.enter_context(patch("core.subprocess.check_output"))
-        self.app = AppTest.from_file("app.py").run()
+        self.app = AppTest.from_file("app.py", default_timeout=15).run()
         self.assertFalse(self.app.exception)
 
     def open_secret_scanning(self):
@@ -128,7 +132,7 @@ class TestDashboard(unittest.TestCase):
         self.assertIn("successfully blocked pushes", self.app.markdown[0].value)
         self.assertIn("push protection bypasses", self.app.markdown[0].value)
         self.assertIn("not yet been refreshed", self.app.info[0].value)
-        self.assertFalse(self.app.metric)
+        self.assertTrue(all(metric.value == "N/A" for metric in self.app.metric))
         self.assertIn("Exposure Inventory", self.app.get("page_link")[0].proto.label)
         self.app.switch_page(INVENTORY).run()
         self.assertFalse(self.app.exception)
@@ -145,7 +149,7 @@ class TestDashboard(unittest.TestCase):
         self.refresh()
         self.assertIn("Audit collection: unavailable", self.app.warning[0].value)
         self.assertTrue(any("not a zero count" in item.value for item in self.app.info))
-        self.assertFalse(self.app.metric)
+        self.assertTrue(all(metric.value == "N/A" for metric in self.app.metric))
 
     def test_partial_refresh_preserves_filters_and_renders_local_audit_trends(self):
         self.app.sidebar.text_input[1].set_value("offline-org, acme").run()
@@ -157,14 +161,79 @@ class TestDashboard(unittest.TestCase):
         self.assertEqual(self.app.sidebar.selectbox[0].value, 7)
         self.assertEqual(self.app.sidebar.multiselect[0].value, ["payments-api"])
         timestamp = int(time.time() * 1000)
-        self.fetch.side_effect = [
-            subprocess.CalledProcessError(1, "gh"),
-            json.dumps([[{"_document_id": "a", "@timestamp": timestamp, "repo": "payments-api"}]]),
-        ]
+        def fetch(command, **kwargs):
+            if "/orgs/offline-org/audit-log" in command:
+                raise subprocess.CalledProcessError(1, "gh")
+            if "/orgs/acme/audit-log" in command:
+                return json.dumps([[{"_document_id": "a", "@timestamp": timestamp, "repo": "payments-api"}]])
+            return "[[]]"
+
+        self.fetch.side_effect = fetch
         self.refresh()
         self.assertIn("Audit collection: partial", self.app.warning[0].value)
         self.assertCountEqual(self.app.dataframe[0].value["Latest refresh"], ["Failed", "Successful"])
-        self.assertEqual(self.app.metric[0].value, "1")
+        metrics = {metric.label: metric.value for metric in self.app.metric}
+        self.assertEqual(metrics["Stored bypass audit events"], "1")
         self.assertEqual(len(self.app.get("plotly_chart")), 3)
         self.assertIn("unknown", self.app.get("plotly_chart")[-1].proto.spec)
         self.assertEqual(self.app.sidebar.multiselect[0].value, ["payments-api"])
+
+    def test_api_feeds_are_filtered_and_never_used_as_native_outcome_totals(self):
+        self.open_secret_scanning()
+        created = datetime.fromtimestamp(time.time() - 3_600, timezone.utc)
+        response = datetime.fromtimestamp(created.timestamp() + 600, timezone.utc)
+        alert = {
+            "repository": {"full_name": "acme/payments"},
+            "number": 7, "push_protection_bypassed": True,
+            "push_protection_bypassed_at": created.isoformat(),
+            "created_at": "2021-01-01T00:00:00Z",
+            "secret": "not-for-display",
+        }
+        request = {
+            "repository": {"full_name": "acme/identity"}, "number": 7,
+            "status": "approved", "created_at": created.isoformat(),
+            "responses": [{"status": "approved", "created_at": response.isoformat()}],
+        }
+        self.fetch.side_effect = ["[[]]", json.dumps([[alert], [alert]]), json.dumps([[request]])]
+        self.refresh()
+        commands = [call.args[0] for call in self.fetch.call_args_list]
+        self.assertIn("hide_secret=true", commands[1])
+        self.assertIn("is_bypassed=true", commands[1])
+        self.assertIn("/orgs/acme/bypass-requests/secret-scanning", commands[2])
+        self.assertIn("time_period=month", commands[2])
+
+        def metrics():
+            return {metric.label: metric.value for metric in self.app.metric}
+
+        self.assertEqual(metrics()["Bypassed alerts"], "1")
+        self.assertEqual(metrics()["Bypass requests"], "1 request")
+        self.assertEqual(metrics()["Mean time to response"], "10.0 minutes")
+        self.assertEqual(metrics()["Secrets blocked"], "N/A")
+        self.assertEqual(metrics()["Total intercepted"], "N/A")
+        self.assertNotIn("not-for-display", self.app.dataframe[0].value.to_string())
+        self.app.sidebar.multiselect[0].set_value(["acme/payments"]).run()
+        self.assertEqual(metrics()["Bypassed alerts"], "1")
+        self.assertEqual(metrics()["Bypass requests"], "0 requests")
+        self.assertEqual(metrics()["Mean time to response"], "N/A")
+        self.app.sidebar.selectbox[0].set_value(90).run()
+        self.fetch.side_effect = ["[[]]", "[[]]"]
+        self.refresh()
+        self.assertEqual(metrics()["Bypass requests"], "N/A")
+        self.assertEqual(self.fetch.call_count, 5)
+
+    def test_simulation_outcomes_add_up_in_the_selected_repository(self):
+        self.open_secret_scanning()
+        self.app.sidebar.radio[0].set_value("Simulation").run()
+        self.app.sidebar.button[0].click().run()
+        self.app.sidebar.multiselect[0].set_value(["payments-api"]).run()
+        self.assertFalse(self.app.exception)
+        metrics = {metric.label: metric.value for metric in self.app.metric}
+        bypassed, blocked, total = (
+            int(metrics[label].replace(",", ""))
+            for label in ("Bypassed secrets", "Secrets blocked", "Total intercepted")
+        )
+        self.assertGreater(bypassed, 0)
+        self.assertGreater(blocked, 0)
+        self.assertEqual(total, bypassed + blocked)
+        self.assertTrue(any(f"{bypassed:,} of {total:,}" == metric.value for metric in self.app.metric))
+        self.fetch.assert_not_called()
