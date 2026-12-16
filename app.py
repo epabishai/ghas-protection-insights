@@ -7,7 +7,7 @@ from dashboard import filter_repositories, load_events, refresh_audit, reporting
 st.set_page_config(page_title="GHAS Protection Insights", page_icon="🛡️", layout="wide")
 st.title("🛡️ GHAS Protection Insights")
 st.caption("Executive security intelligence | GitHub Secret Protection")
-st.page_link("pages/1_Secret_Scanning.py", label="Secret Scanning: native metrics and audit coverage")
+st.page_link("pages/1_Secret_Scanning.py", label="Secret Scanning: push protection overview")
 
 enterprise, orgs, days = reporting_scope("dashboard")
 source_label = st.sidebar.radio("Data source", ["Simulation", "Live GitHub audit"])
