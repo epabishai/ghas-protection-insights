@@ -1,4 +1,3 @@
-import hashlib
 import json
 import subprocess
 import tempfile
@@ -34,68 +33,75 @@ class TestAuditCollection(unittest.TestCase):
         self.fetch = stack.enter_context(patch("core.subprocess.check_output"))
         self.now = int(time.time() * 1000)
 
+    def event(self, identifier, **fields):
+        return {"_document_id": identifier, "@timestamp": self.now, "org": "acme",
+                "action": core.AUDIT_ACTION, **fields}
+
     def load(self, *pages, enterprise="enterprise"):
         self.fetch.return_value = json.dumps(pages)
-        return core.collect(enterprise, "org")
+        return core.collect(enterprise, now_ms=self.now)
 
-    def test_documented_reason_legacy_fallback_and_literal_redaction(self):
-        def event(identifier, **fields):
-            return {"_document_id": identifier, "@timestamp": self.now, **fields}
+    def stored(self, *columns):
+        with core.connect() as db:
+            return db.execute(f"SELECT {', '.join(columns)} FROM events").fetchall()
 
+    def test_queries_enterprise_audit_log_for_bypass_action_in_window(self):
+        self.load([])
+        command = self.fetch.call_args.args[0]
+        self.assertIn("/enterprises/enterprise/audit-log", command)
+        self.assertNotIn("/orgs/", " ".join(command))
+        since = time.strftime("%Y-%m-%d", time.gmtime(self.now / 1000 - core.AUDIT_WINDOW_DAYS * 86400))
+        self.assertIn(f"phrase=action:{core.AUDIT_ACTION} created:>={since}", command)
+        self.assertIn("--paginate", command)
+
+    def test_only_attributed_bypass_events_in_window_are_counted(self):
+        old = self.now - (core.AUDIT_WINDOW_DAYS + 1) * core.DAY_MS
         self.assertEqual(self.load(
-            [
-                event("one", push_protection_bypass_reason="used_in_tests", reason="legacy"),
-                event("two", reason="legacy"),
-            ],
-            [event("three", secret="SYNTHETIC_PRIVATE_VALUE", reason="echo SYNTHETIC_PRIVATE_VALUE")],
+            [self.event("one", repo="acme/payments"), self.event("dup", repo="payments")],
+            [self.event("one", repo="acme/payments"),
+             self.event("request", action="secret_scanning_push_protection_request.create"),
+             self.event("old", **{"@timestamp": old}),
+             self.event("future", **{"@timestamp": self.now + core.DAY_MS}),
+             self.event("other-org", org="beta", repo="beta/payments")],
         ), 3)
-        with core.connect() as db:
-            self.assertCountEqual(
-                db.execute("SELECT reason FROM events").fetchall(),
-                [("used_in_tests",), ("legacy",), (None,)],
-            )
+        self.assertCountEqual(self.stored("org", "repo", "source"), [
+            ("acme", "acme/payments", core.AUDIT_SOURCE), ("acme", "acme/payments", core.AUDIT_SOURCE),
+            ("beta", "beta/payments", core.AUDIT_SOURCE),
+        ])
+        self.assertEqual(core.audit_refresh("enterprise")["status"], "successful")
+
+    def test_unattributed_or_invalid_events_make_refresh_partial(self):
+        self.assertEqual(self.load([
+            self.event("ok"), self.event("no-org", org=None), self.event("bad-ts", **{"@timestamp": "x"}), "noise",
+        ]), 1)
+        refresh = core.audit_refresh("enterprise")
+        self.assertEqual((refresh["status"], refresh["succeeded_at"]), ("partial", self.now))
+
+    def test_reason_redaction_and_enrichment_without_double_counting(self):
+        self.assertEqual(self.load([
+            self.event("one", push_protection_bypass_reason="used_in_tests", reason="legacy"),
+            self.event("two"),
+            self.event("three", secret="SYNTHETIC_PRIVATE_VALUE", reason="echo SYNTHETIC_PRIVATE_VALUE"),
+        ]), 3)
+        self.assertEqual(self.load([self.event("two", reason="false_positive")]), 0)
+        self.assertCountEqual(self.stored("reason"), [("used_in_tests",), ("false_positive",), (None,)])
         self.assertNotIn(b"SYNTHETIC_PRIVATE_VALUE", self.db.read_bytes())
+        payload = {k: v for k, v in self.event(None).items() if k != "_document_id"}
+        self.assertEqual(self.load([payload]), 1)
+        self.assertEqual(self.load([{**payload, "push_protection_bypass_reason": "fix_later"}]), 0)
+        self.assertEqual(self.load([payload], enterprise="other"), 1)
 
-    def test_repeat_import_enriches_legacy_rows_with_and_without_document_id(self):
-        first = {"@timestamp": self.now, "_document_id": "one"}
-        second = {"@timestamp": self.now, "repo": "org/repo", "reason": None}
-        digest = hashlib.sha256(json.dumps(second, sort_keys=True).encode()).hexdigest()
-        with core.connect() as db:
-            db.executemany(
-                "INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?)",
-                [
-                    (f"audit:org:{identifier}", "enterprise", "org", repo,
-                     self.now, "bypass", None, None, "audit")
-                    for identifier, repo in [("one", None), (digest, "org/repo")]
-                ],
-            )
-        enriched = [
-            {**first, "push_protection_bypass_reason": "false_positive"},
-            {**second, "push_protection_bypass_reason": "fix_later"},
-        ]
-        self.assertEqual(self.load(enriched), 0)
-        self.assertEqual(self.load(enriched), 0)
-        self.assertEqual(self.load(enriched, enterprise="other"), 2)
-        with core.connect() as db:
-            self.assertCountEqual(
-                db.execute("SELECT enterprise, reason FROM events").fetchall(),
-                [(enterprise, reason) for enterprise in ("enterprise", "other")
-                 for reason in ("false_positive", "fix_later")],
-            )
-
-    def test_refresh_outcomes_preserve_stored_events(self):
-        self.assertEqual(self.load([]), 0)
-        with core.connect() as db:
-            self.assertEqual(db.execute("SELECT status FROM audit_refreshes").fetchone()[0], "successful")
-        self.assertEqual(self.load([{"@timestamp": self.now}, {"@timestamp": "invalid"}]), 1)
-        with core.connect() as db:
-            self.assertEqual(db.execute("SELECT status FROM audit_refreshes").fetchone()[0], "partial")
+    def test_refresh_outcomes_preserve_events_and_last_success(self):
+        self.load([self.event("one")])
+        success = core.audit_refresh("enterprise")
         self.fetch.side_effect = subprocess.CalledProcessError(1, "gh")
         with self.assertRaises(core.AuditCollectionError):
-            core.collect("enterprise", "org")
-        with core.connect() as db:
-            self.assertEqual(db.execute("SELECT status FROM audit_refreshes").fetchone()[0], "failed")
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
+            core.collect("enterprise", now_ms=self.now + 1)
+        refresh = core.audit_refresh("enterprise")
+        self.assertEqual(refresh["status"], "failed")
+        self.assertEqual(refresh["succeeded_at"], success["succeeded_at"])
+        self.assertEqual(len(self.stored("id")), 1)
+        self.assertIsNone(core.audit_refresh("never-refreshed"))
 
     def test_collection_failures_have_safe_guidance(self):
         private = "PRIVATE_PAYLOAD_SENTINEL"
@@ -109,8 +115,8 @@ class TestAuditCollection(unittest.TestCase):
             (gh_error("To get started with GitHub CLI, please run: gh auth login"), "needs authentication"),
             (gh_error("gh: HTTP 401"), "rejected authentication (HTTP 401)"),
             (gh_error(f"gh: {private} (HTTP 403)\nAuthorize in your web browser: {private}"),
-             "refused access (HTTP 403)"),
-            (gh_error(f"gh: {private} (HTTP 404)"), "check the organization login"),
+             "read:audit_log"),
+            (gh_error(f"gh: {private} (HTTP 404)"), "check the enterprise slug"),
             (gh_error(f"gh: API rate limit exceeded for {private} (HTTP 403)"), "rate limited"),
             (gh_error(f"gh: {private} (HTTP 429)"), "rate limited"),
             (gh_error(f"gh: {private} (HTTP 503)"), "server error (HTTP 503)"),
@@ -123,19 +129,11 @@ class TestAuditCollection(unittest.TestCase):
                 self.fetch.side_effect = result if isinstance(result, Exception) else None
                 self.fetch.return_value = result
                 with self.assertRaises(core.AuditCollectionError) as raised:
-                    core.collect("enterprise", "org")
+                    core.collect("enterprise")
                 self.assertIn(guidance.lower(), str(raised.exception).lower())
                 self.assertNotIn(private, str(raised.exception))
 
-    def test_invalid_org_does_not_invoke_github(self):
-        with self.assertRaisesRegex(core.AuditCollectionError, "Use a GitHub organization login"):
-            core.collect("enterprise", "https://example.test/not-an-org")
+    def test_invalid_enterprise_does_not_invoke_github(self):
+        with self.assertRaisesRegex(core.AuditCollectionError, "Use a GitHub enterprise slug"):
+            core.collect("https://example.test/not-an-enterprise")
         self.fetch.assert_not_called()
-
-    def test_reasonless_fallback_identity_is_stable_on_repeat_import(self):
-        event = {"@timestamp": self.now, "repo": "org/repo"}
-        self.assertEqual(self.load([event]), 1)
-        self.assertEqual(self.load([{**event, "push_protection_bypass_reason": "used_in_tests"}]), 0)
-        self.assertEqual(self.load([event]), 0)
-        with core.connect() as db:
-            self.assertEqual(db.execute("SELECT reason FROM events").fetchall(), [("used_in_tests",)])

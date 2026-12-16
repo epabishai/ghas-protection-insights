@@ -1,12 +1,13 @@
 """Shared reporting scope and event displays for the Streamlit dashboards."""
 import os
 import time
+from datetime import datetime, timezone
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from core import AuditCollectionError, collect, connect, valid_org
+from core import AuditCollectionError, audit_refresh, collect, connect, valid_org
 
 
 def reporting_scope(view):
@@ -50,7 +51,23 @@ def load_events(enterprise, orgs, days, source):
             db,
             params=(enterprise, source, int(time.time() * 1000) - days * 86400000),
         )
-    return data[data["org"].isin(orgs)]
+    wanted = {org.casefold() for org in orgs}
+    return data[data["org"].str.casefold().isin(wanted)]
+
+
+def repo_matches(repo, org, selected):
+    """Match fully qualified names case-insensitively; owner-less (simulated) names match as-is."""
+    if not selected:
+        return True
+    if not isinstance(repo, str):
+        return False
+    wanted = {value.casefold() for value in selected}
+    full = repo if "/" in repo else f"{org}/{repo}"
+    return full.casefold() in wanted or ("/" not in repo and repo.casefold() in wanted)
+
+
+def in_orgs(repo, orgs):
+    return isinstance(repo, str) and repo.split("/", 1)[0].casefold() in {o.casefold() for o in orgs}
 
 
 def filter_repositories(data, enterprise, orgs, days, *, view, extra_repos=()):
@@ -66,36 +83,42 @@ def filter_repositories(data, enterprise, orgs, days, *, view, extra_repos=()):
     st.session_state[f"{view}_repo_options"] = (scope, options)
     selected = st.sidebar.multiselect("Repositories", options, key=key)
     st.session_state["reporting_repos"] = (scope, selected, view)
-    return (data[data["repo"].isin(selected)] if selected else data), selected
+    if not selected:
+        return data, selected
+    keep = [repo_matches(repo, org, selected) for repo, org in zip(data["repo"], data["org"])]
+    return data.loc[keep], selected
 
 
-def refresh_audit(enterprise, orgs):
-    imported, failures = 0, []
-    for index, org in enumerate(orgs, start=1):
-        try:
-            imported += collect(enterprise, org)
-        except AuditCollectionError as exc:
-            label = f"`{org}`" if valid_org(org) else f"Organization #{index}"
-            failures.append(f"- {label}: {exc}")
-    if failures:
-        st.sidebar.error(
-            f"GitHub collection failed for {len(failures)} of {len(orgs)} organizations.\n\n"
-            + "\n".join(failures)
-        )
-    if len(failures) < len(orgs):
-        st.sidebar.info(f"Imported {imported:,} new bypass audit events.")
+def refresh_audit(enterprise):
+    """Refresh enterprise bypass events. There is no organization audit-log fallback."""
+    try:
+        imported = collect(enterprise)
+    except AuditCollectionError as exc:
+        label = f"`{enterprise}`" if valid_org(enterprise) else "the configured enterprise"
+        st.sidebar.error(f"Enterprise audit log collection failed for {label}: {exc}")
+        return
+    st.sidebar.info(f"Imported {imported:,} new bypass audit events.")
 
 
-def audit_coverage(enterprise, orgs):
-    with connect() as db:
-        refreshes = {
-            org: (status, timestamp)
-            for org, status, timestamp in db.execute(
-                "SELECT org, status, refreshed_at FROM audit_refreshes WHERE enterprise=?",
-                (enterprise,),
-            )
-        }
-    return {org: refreshes.get(org, ("not yet collected", None)) for org in orgs}
+def audit_status(enterprise):
+    """Return (level, message, refresh) describing enterprise audit coverage."""
+    refresh = audit_refresh(enterprise)
+    if refresh is None:
+        return "info", "Enterprise audit log: unavailable. This enterprise has not yet been refreshed.", None
+    if refresh["status"] == "successful":
+        return "success", "Enterprise audit log: successful latest refresh.", refresh
+    if refresh["status"] == "partial":
+        return ("warning", "Enterprise audit log: partial. Some events could not be interpreted; "
+                "stored results may be incomplete.", refresh)
+    if refresh["succeeded_at"] is not None:
+        return ("warning", "Enterprise audit log: unavailable. The latest refresh failed; showing events "
+                "stored by an earlier refresh, which may be stale.", refresh)
+    return ("warning", "Enterprise audit log: unavailable. No refresh has succeeded; check enterprise "
+            "owner access and the read:audit_log scope.", refresh)
+
+
+def utc(ms, fmt="%Y-%m-%d %H:%M UTC"):
+    return "—" if ms is None else datetime.fromtimestamp(ms / 1000, timezone.utc).strftime(fmt)
 
 
 def show_activity(data, *, audit):

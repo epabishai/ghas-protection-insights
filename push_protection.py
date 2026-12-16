@@ -1,10 +1,8 @@
-"""Read-only, metadata-only snapshots for the Secret Scanning dashboard."""
+"""Read-only, metadata-only delegated bypass request snapshots for the Secret Scanning page."""
 from datetime import datetime
 from subprocess import CalledProcessError
 
-from core import github_rows, valid_org
-
-DAY_MS = 86_400_000
+from core import DAY_MS, github_rows, valid_org
 
 
 class MetadataCollectionError(Exception):
@@ -16,18 +14,6 @@ def _timestamp(value):
     if result.tzinfo is None:
         raise ValueError("Expected a timestamp with a UTC offset")
     return int(result.timestamp() * 1000)
-
-
-def _alert(row):
-    return {
-        "repo": row["repository"]["full_name"],
-        "number": row["number"],
-        "ts": _timestamp(row["push_protection_bypassed_at"]),
-        "secret_type": row.get("secret_type"),
-        "state": row.get("state"),
-        "validity": row.get("validity"),
-        "delegated": bool(row.get("push_protection_bypass_request_html_url")),
-    }
 
 
 def _request(row):
@@ -49,29 +35,19 @@ def _request(row):
     }
 
 
-def collect_metadata(org, feed, days, now_ms):
-    """Return one row per repository and alert/request number in the selected window."""
+def collect_requests(org, days, now_ms):
+    """Return one row per repository and request number created in the 7- or 30-day window."""
     if not valid_org(org):
         raise MetadataCollectionError("Expected a GitHub organization name.")
-    if feed == "alerts":
-        endpoint = "secret-scanning/alerts"
-        filters = ("-F", "is_bypassed=true", "-F", "hide_secret=true")
-        normalize = _alert
-    elif feed == "requests" and days in (7, 30):
-        endpoint = "bypass-requests/secret-scanning"
-        period = "week" if days == 7 else "month"
-        filters = ("-f", f"time_period={period}", "-f", "request_status=all")
-        normalize = _request
-    else:
+    if days not in (7, 30):
         raise MetadataCollectionError("This feed does not support the selected reporting period.")
-
+    period = "week" if days == 7 else "month"
     start = now_ms - days * DAY_MS
     records = {}
     try:
-        for raw in github_rows(f"/orgs/{org}/{endpoint}", *filters):
-            if feed == "alerts" and raw.get("push_protection_bypassed") is not True:
-                continue
-            row = normalize(raw)
+        for raw in github_rows(f"/orgs/{org}/bypass-requests/secret-scanning",
+                               "-f", f"time_period={period}", "-f", "request_status=all"):
+            row = _request(raw)
             if not isinstance(row["repo"], str) or not row["repo"] or type(row["number"]) is not int:
                 raise ValueError("Missing repository or number")
             if start <= row["ts"] <= now_ms:
