@@ -53,11 +53,11 @@ def load_events(enterprise, orgs, days, source):
     return data[data["org"].isin(orgs)]
 
 
-def filter_repositories(data, enterprise, orgs, days, *, view):
+def filter_repositories(data, enterprise, orgs, days, *, view, extra_repos=()):
     scope = (enterprise, tuple(orgs), days)
     saved_scope, saved_repos, writer = st.session_state.get("reporting_repos", (None, [], None))
     previous = saved_repos if saved_scope == scope else []
-    options = sorted(set(data["repo"].dropna()) | set(previous))
+    options = sorted(set(data["repo"].dropna()) | set(previous) | set(extra_repos))
     key = f"{view}_repo_filter"
     # Older Streamlit releases reset multiselects when their options change.
     if (writer != view or key not in st.session_state

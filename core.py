@@ -77,15 +77,20 @@ def simulate(enterprise, org, count=3000, days=90):
 def _audit_events(org):
     if not valid_org(org):
         raise ValueError("Expected a GitHub organization name")
-    raw = subprocess.check_output([
-        "gh", "api", "--method", "GET", "--paginate", "--slurp",
+    return github_rows(
         f"/orgs/{org}/audit-log",
         "-f", "phrase=action:secret_scanning_push_protection.bypass",
-        "-F", "per_page=100",
+    )
+
+
+def github_rows(endpoint, *fields):
+    raw = subprocess.check_output([
+        "gh", "api", "--method", "GET", "--paginate", "--slurp",
+        endpoint, *fields, "-F", "per_page=100",
     ], text=True, stderr=subprocess.PIPE)
     pages = json.loads(raw)
     if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
-        raise ValueError("Unexpected paginated audit response")
+        raise ValueError("Unexpected paginated GitHub response")
     return (event for page in pages for event in page)
 
 
