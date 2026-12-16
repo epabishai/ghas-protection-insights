@@ -13,7 +13,43 @@ DB = Path(os.getenv("DB_PATH", "data/security.db"))
 
 
 class AuditCollectionError(Exception):
-    """An organization audit refresh could not be completed."""
+    """An organization audit refresh failed, with safe guidance for the operator."""
+
+
+def _audit_failure(exc):
+    if isinstance(exc, FileNotFoundError):
+        return "GitHub CLI (gh) was not found. Install it where the dashboard runs."
+    if isinstance(exc, ValueError):
+        return "GitHub CLI returned an unexpected audit response. Check `gh --version` and retry."
+    if isinstance(exc, subprocess.CalledProcessError):
+        stderr = (exc.stderr or "").strip()
+        if stderr.split("\n", 1)[0] == "unknown flag: --slurp":
+            return "GitHub CLI does not support --slurp. Update gh where the dashboard runs."
+        match = re.search(
+            r"^gh: (?:(?P<message>[^\n]+) \(HTTP (?P<status>[1-5][0-9]{2})\)"
+            r"|HTTP (?P<bare_status>[1-5][0-9]{2}))$",
+            stderr,
+            re.MULTILINE,
+        )
+        if match:
+            message = match["message"] or ""
+            status = match["status"] or match["bare_status"]
+            if status == "429" or (status == "403" and message.lower().startswith((
+                "api rate limit exceeded", "you have exceeded a secondary rate limit",
+            ))):
+                return f"GitHub rate limited audit requests (HTTP {status}). Wait before retrying."
+            if status == "401":
+                return "GitHub rejected authentication (HTTP 401). Check the dashboard's GitHub credential."
+            if status == "403":
+                return "GitHub refused access (HTTP 403). Check audit-log permissions, SSO, and organization policy."
+            if status == "404":
+                return "GitHub could not find or expose the audit log (HTTP 404). Check the organization login and access."
+            if status.startswith("5"):
+                return f"GitHub returned a server error (HTTP {status}). Retry later."
+            return f"GitHub rejected the audit request (HTTP {status}). Check GitHub CLI and audit API configuration."
+        if stderr.startswith(("To get started with GitHub CLI", "gh: To use GitHub CLI")):
+            return "GitHub CLI needs authentication. Set GH_TOKEN in Docker or sign in where the dashboard runs."
+    return "Could not complete the audit request. Run the GitHub CLI audit check where the dashboard runs."
 
 
 def valid_org(org):
@@ -76,7 +112,7 @@ def simulate(enterprise, org, count=3000, days=90):
 
 def _audit_events(org):
     if not valid_org(org):
-        raise ValueError("Expected a GitHub organization name")
+        raise AuditCollectionError("Use a GitHub organization login, not a URL or display name.")
     return github_rows(
         f"/orgs/{org}/audit-log",
         "-f", "phrase=action:secret_scanning_push_protection.bypass",
@@ -135,10 +171,12 @@ def collect(enterprise, org):
     """Collect bypass audit events and record the latest organization refresh."""
     try:
         events = _audit_events(org)
-    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+    except (AuditCollectionError, OSError, subprocess.CalledProcessError, ValueError) as exc:
         with connect() as conn:
             _record_refresh(conn, enterprise, org, "failed")
-        raise AuditCollectionError("GitHub audit refresh failed") from exc
+        if isinstance(exc, AuditCollectionError):
+            raise
+        raise AuditCollectionError(_audit_failure(exc)) from None
 
     status, imported = "successful", 0
     scope = _fingerprint([enterprise, org])

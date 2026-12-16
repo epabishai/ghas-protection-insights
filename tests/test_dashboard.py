@@ -26,6 +26,39 @@ INVENTORY = "pages/2_Exposure_Inventory.py"
 
 
 class TestSecretScanningScript(unittest.TestCase):
+    def test_audit_feedback_keeps_partial_success_and_does_not_echo_private_input(self):
+        ui = ModuleType("streamlit")
+        ui.sidebar = Mock()
+        plotly = ModuleType("plotly")
+        plotly.express = ModuleType("plotly.express")
+        modules = {
+            "streamlit": ui, "pandas": ModuleType("pandas"),
+            "plotly": plotly, "plotly.express": plotly.express,
+        }
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            core, "DB", Path(directory) / "test.db",
+        ), patch.dict(sys.modules, modules), patch(
+            "core.subprocess.check_output",
+            side_effect=[
+                subprocess.CalledProcessError(
+                    1, "gh", stderr="gh: PRIVATE_PAYLOAD_SENTINEL (HTTP 404)",
+                ),
+                "[[]]",
+            ],
+        ) as fetch:
+            refresh = runpy.run_path("dashboard.py")["refresh_audit"]
+            refresh("enterprise", ["https://example.test/private-org-input", "offline-org", "acme"])
+
+        message = ui.sidebar.error.call_args.args[0]
+        self.assertIn("2 of 3 organizations", message)
+        self.assertIn("Organization #1: Use a GitHub organization login", message)
+        self.assertIn("`offline-org`", message)
+        self.assertIn("HTTP 404", message)
+        self.assertNotIn("private-org-input", message)
+        self.assertNotIn("PRIVATE_PAYLOAD_SENTINEL", message)
+        self.assertEqual(fetch.call_count, 2)
+        ui.sidebar.info.assert_called_once_with("Imported 0 new bypass audit events.")
+
     def test_required_period_and_audit_states_with_mocked_renderer(self):
         ui = ModuleType("streamlit")
         ui.session_state = {"reporting_scope": {
@@ -163,13 +196,21 @@ class TestDashboard(unittest.TestCase):
         timestamp = int(time.time() * 1000)
         def fetch(command, **kwargs):
             if "/orgs/offline-org/audit-log" in command:
-                raise subprocess.CalledProcessError(1, "gh")
+                raise subprocess.CalledProcessError(
+                    1, "gh", stderr="gh: PRIVATE_PAYLOAD_SENTINEL (HTTP 404)",
+                )
             if "/orgs/acme/audit-log" in command:
                 return json.dumps([[{"_document_id": "a", "@timestamp": timestamp, "repo": "payments-api"}]])
             return "[[]]"
 
         self.fetch.side_effect = fetch
         self.refresh()
+        error = self.app.sidebar.error[0].value
+        self.assertIn("1 of 2 organizations", error)
+        self.assertIn("`offline-org`", error)
+        self.assertIn("HTTP 404", error)
+        self.assertNotIn("PRIVATE_PAYLOAD_SENTINEL", error)
+        self.assertIn("Imported 1 new bypass audit events.", self.app.sidebar.info[0].value)
         self.assertIn("Audit collection: partial", self.app.warning[0].value)
         self.assertCountEqual(self.app.dataframe[0].value["Latest refresh"], ["Failed", "Successful"])
         metrics = {metric.label: metric.value for metric in self.app.metric}

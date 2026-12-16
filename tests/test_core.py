@@ -97,6 +97,41 @@ class TestAuditCollection(unittest.TestCase):
             self.assertEqual(db.execute("SELECT status FROM audit_refreshes").fetchone()[0], "failed")
             self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
 
+    def test_collection_failures_have_safe_guidance(self):
+        private = "PRIVATE_PAYLOAD_SENTINEL"
+
+        def gh_error(stderr):
+            return subprocess.CalledProcessError(1, ["gh"], stderr=stderr)
+
+        failures = [
+            (FileNotFoundError("gh"), "was not found"),
+            (gh_error("unknown flag: --slurp\nUsage: gh api"), "does not support --slurp"),
+            (gh_error("To get started with GitHub CLI, please run: gh auth login"), "needs authentication"),
+            (gh_error("gh: HTTP 401"), "rejected authentication (HTTP 401)"),
+            (gh_error(f"gh: {private} (HTTP 403)\nAuthorize in your web browser: {private}"),
+             "refused access (HTTP 403)"),
+            (gh_error(f"gh: {private} (HTTP 404)"), "check the organization login"),
+            (gh_error(f"gh: API rate limit exceeded for {private} (HTTP 403)"), "rate limited"),
+            (gh_error(f"gh: {private} (HTTP 429)"), "rate limited"),
+            (gh_error(f"gh: {private} (HTTP 503)"), "server error (HTTP 503)"),
+            (gh_error(f"gh: {private}"), "run the github cli audit check"),
+            (private, "unexpected audit response"),
+            (json.dumps({"message": private}), "unexpected audit response"),
+        ]
+        for result, guidance in failures:
+            with self.subTest(guidance=guidance):
+                self.fetch.side_effect = result if isinstance(result, Exception) else None
+                self.fetch.return_value = result
+                with self.assertRaises(core.AuditCollectionError) as raised:
+                    core.collect("enterprise", "org")
+                self.assertIn(guidance.lower(), str(raised.exception).lower())
+                self.assertNotIn(private, str(raised.exception))
+
+    def test_invalid_org_does_not_invoke_github(self):
+        with self.assertRaisesRegex(core.AuditCollectionError, "Use a GitHub organization login"):
+            core.collect("enterprise", "https://example.test/not-an-org")
+        self.fetch.assert_not_called()
+
     def test_reasonless_fallback_identity_is_stable_on_repeat_import(self):
         event = {"@timestamp": self.now, "repo": "org/repo"}
         self.assertEqual(self.load([event]), 1)
